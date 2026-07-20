@@ -5,17 +5,7 @@ chunks the code semantically with tree-sitter, embeds and stores it in
 Postgres/pgvector, and answers questions about it grounded in the actual
 retrieved source — every claim cites a `file:line` range, not a guess.
 
-```
-$ sift
-sift — code RAG. Type /help for commands.
-
-(myrepo) › how does auth work here?
-
-sift
-Requests hit AuthMiddleware.validate (src/auth/middleware.py:22-58), which
-checks the Bearer token against Redis (src/auth/tokens.py:14-31) before
-falling through to the route handler...
-```
+![sift demo](docs/demo.gif)
 
 ## Contents
 
