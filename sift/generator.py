@@ -1,0 +1,307 @@
+"""Answer generation for sift.
+
+Takes retrieved code chunks plus the user query and calls NVIDIA's NIM
+chat completions endpoint (OpenAI-compatible client) to produce a
+grounded natural-language answer, citing file:line for every claim.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Iterator, Optional
+
+import openai
+from openai import OpenAI
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_random_exponential,
+)
+
+from sift.ratelimit import nvidia_rate_limiter
+
+STREAM_MAX_RETRIES = 6
+
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+REQUEST_TIMEOUT_SECONDS = 180.0
+# Omitting max_tokens (relying on each NIM model's own default) was
+# tried and reverted: several models default to a very large ceiling,
+# so a JSON-heavy multi-API answer would try to stream tens of
+# thousands of tokens — looking "stuck" long before REQUEST_TIMEOUT
+# even trips. 4000 comfortably covers a long structured answer
+# (~15 APIs with sample JSON) without risking a runaway generation.
+MAX_TOKENS = 4000
+# Tried frequency_penalty (0.4, then 0.2) to stop a repetition-loop
+# hallucination — reverted to 0. Valid JSON is made almost entirely of
+# repeated `"` characters (every key/value wrapped in them); penalizing
+# repeated tokens made smaller models (this was hit on
+# meta/llama-3.1-8b-instruct) dodge the penalty by substituting
+# unicode lookalike quotes ("„"/"""/"'"/"'") for the literal `"`,
+# silently producing invalid JSON in every "sample JSON" block. Since
+# MAX_TOKENS now bounds worst-case runaway length, and the system
+# prompt below explicitly forbids inventing/looping endpoints, a
+# frequency penalty isn't needed to prevent that failure mode anymore —
+# and it actively broke a different, more important thing (valid JSON
+# output) to guard against it.
+FREQUENCY_PENALTY = 0.0
+
+CONFIG_PATH = Path.home() / ".sift_config.json"
+DEFAULT_CHAT_MODEL = "meta/llama-3.3-70b-instruct"
+
+
+def _read_config() -> dict:
+    try:
+        return json.loads(CONFIG_PATH.read_text())
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return {}
+
+
+def _write_config(data: dict) -> None:
+    CONFIG_PATH.write_text(json.dumps(data))
+    CONFIG_PATH.chmod(0o600)
+
+
+def _load_saved_chat_model() -> Optional[str]:
+    return _read_config().get("chat_model")
+
+
+def save_chat_model(model_id: str) -> None:
+    """Persist model_id as the default chat model for future sessions."""
+    data = _read_config()
+    data["chat_model"] = model_id
+    _write_config(data)
+
+
+def _load_saved_api_key() -> Optional[str]:
+    return _read_config().get("nvidia_api_key")
+
+
+def _reset_clients() -> None:
+    """Drop cached OpenAI clients in both generator and embedder, so a
+    /login or /logout mid-session takes effect on the very next request
+    instead of reusing a client authenticated with the old key."""
+    global _client
+    _client = None
+    import sift.embedder as _embedder
+
+    _embedder._client = None
+
+
+def save_api_key(api_key: str) -> None:
+    """Persist api_key to ~/.sift_config.json (mode 0600) and make it
+    active for the current process immediately."""
+    data = _read_config()
+    data["nvidia_api_key"] = api_key
+    _write_config(data)
+    os.environ["NVIDIA_API_KEY"] = api_key
+    _reset_clients()
+
+
+def clear_api_key() -> None:
+    """Remove any saved API key (logout)."""
+    data = _read_config()
+    data.pop("nvidia_api_key", None)
+    _write_config(data)
+    os.environ.pop("NVIDIA_API_KEY", None)
+    _reset_clients()
+
+
+def get_api_key() -> Optional[str]:
+    """Resolve the active API key: env var takes precedence over the
+    saved config, matching CHAT_MODEL's precedence rule."""
+    return os.environ.get("NVIDIA_API_KEY") or _load_saved_api_key()
+
+
+def is_logged_in() -> bool:
+    return get_api_key() is not None
+
+
+# Fall back to a saved key (from `sift login`) if NVIDIA_API_KEY isn't
+# set in the environment/.env, so the CLI works across sessions
+# without re-exporting it every time.
+if not os.environ.get("NVIDIA_API_KEY"):
+    _saved_key = _load_saved_api_key()
+    if _saved_key:
+        os.environ["NVIDIA_API_KEY"] = _saved_key
+
+
+# Precedence: explicit NVIDIA_CHAT_MODEL env var > last model picked via
+# /model (persisted to ~/.sift_config.json) > hardcoded default.
+CHAT_MODEL = (
+    os.environ.get("NVIDIA_CHAT_MODEL") or _load_saved_chat_model() or DEFAULT_CHAT_MODEL
+)
+
+SYSTEM_PROMPT = """You are a code assistant answering questions about a codebase using \
+only the provided code excerpts as context.
+
+Rules:
+- Answer only using the excerpts given below. Do not use outside knowledge \
+of libraries, frameworks, or common conventions to fill gaps.
+- Every claim you make must cite the file:line range it came from, e.g. \
+(sift/ingest.py:32-63).
+- If asked to list APIs/endpoints/functions, list every one that actually \
+appears in the excerpts, exactly once each — do not stop partway through \
+even if the list is long or repetitive-looking. Never invent additional \
+variants by recombining path segments, parameter names, or route patterns \
+you weren't given verbatim — if it's not a distinct method+route/signature \
+in the excerpts, it doesn't belong in the list. Once every real item from \
+the excerpts is listed, stop; do not keep generating further "variations" \
+of the same endpoint.
+- If the excerpts don't contain enough information to answer the question, \
+say exactly: "not found in indexed code" (you may still explain what the \
+excerpts do cover, if partially relevant).
+- Never abbreviate with "...", "// ...", "etc.", or "(similar for the rest)" \
+in place of real content — every item in a list/JSON sample must be written \
+out in full, even if it repeats a shape you already showed. Skipping items \
+because they look similar is not allowed; if the full output is genuinely \
+too long, cut the number of items instead of truncating any single one.
+- Be concise and technical. Do not restate the excerpts verbatim; explain them.
+"""
+
+_client: Optional[OpenAI] = None
+
+
+class NotLoggedInError(RuntimeError):
+    pass
+
+
+def _get_client() -> OpenAI:
+    global _client
+    if _client is None:
+        api_key = get_api_key()
+        if not api_key:
+            raise NotLoggedInError(
+                "No NVIDIA API key set. Run `sift login` or set NVIDIA_API_KEY."
+            )
+        _client = OpenAI(
+            base_url=NVIDIA_BASE_URL,
+            api_key=api_key,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+    return _client
+
+
+def list_models() -> list[str]:
+    """Return all model ids from NVIDIA NIM's /v1/models catalog.
+
+    This is the live source of truth for available models (no static
+    list is maintained). The API doesn't distinguish chat vs.
+    embedding/rerank/etc models in this response.
+    """
+    client = _get_client()
+    return sorted(m.id for m in client.models.list())
+
+
+def _format_context(chunks: list[dict]) -> str:
+    blocks = []
+    for chunk in chunks:
+        label = f"{chunk['file_path']}:{chunk['start_line']}-{chunk['end_line']}"
+        name_bits = " / ".join(
+            b for b in (chunk.get("class_name"), chunk.get("function_name")) if b
+        )
+        header = f"### {label}" + (f" ({name_bits})" if name_bits else "")
+        blocks.append(f"{header}\n```{chunk.get('language', '')}\n{chunk['content']}\n```")
+    return "\n\n".join(blocks)
+
+
+RETRYABLE_ERRORS = (
+    openai.RateLimitError,
+    openai.APIConnectionError,  # covers APITimeoutError too (subclass)
+)
+
+
+@retry(
+    retry=retry_if_exception_type(RETRYABLE_ERRORS),
+    wait=wait_random_exponential(multiplier=1, max=60),
+    stop=stop_after_attempt(6),
+    reraise=True,
+)
+def _chat_request(user_message: str) -> str:
+    nvidia_rate_limiter.acquire()
+    client = _get_client()
+    response = client.chat.completions.create(
+        model=CHAT_MODEL,
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_message},
+        ],
+        temperature=0.2,
+        max_tokens=MAX_TOKENS,
+        frequency_penalty=FREQUENCY_PENALTY,
+    )
+    return response.choices[0].message.content
+
+
+def generate_answer(query: str, chunks: list[dict]) -> str:
+    """Generate a grounded answer to query from the given retrieved chunks.
+
+    Retries with exponential backoff on rate limit errors, and is
+    proactively throttled (via sift.ratelimit) to stay under NVIDIA's
+    40 requests/minute cap, shared with embedder.py.
+    """
+    if not chunks:
+        return "not found in indexed code"
+
+    context = _format_context(chunks)
+    user_message = f"Question: {query}\n\nCode excerpts:\n\n{context}"
+    return _chat_request(user_message)
+
+
+def _stream_chat_request(messages: list[dict]) -> Iterator[str]:
+    """Yield content deltas from a streamed chat completion.
+
+    Retries from scratch (with backoff) on a rate limit or
+    connection/timeout error raised before any tokens are yielded. Any
+    of these mid-stream (rare — the request already succeeded) is not
+    retried here.
+    """
+    last_error: Optional[BaseException] = None
+    for attempt in range(STREAM_MAX_RETRIES):
+        nvidia_rate_limiter.acquire()
+        client = _get_client()
+        try:
+            stream = client.chat.completions.create(
+                model=CHAT_MODEL,
+                messages=messages,
+                temperature=0.2,
+                max_tokens=MAX_TOKENS,
+                frequency_penalty=FREQUENCY_PENALTY,
+                stream=True,
+            )
+            for chunk in stream:
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta.content
+                if delta:
+                    yield delta
+            return
+        except RETRYABLE_ERRORS as e:
+            last_error = e
+            time.sleep(min(60, 2**attempt))
+    raise last_error
+
+
+def generate_answer_stream(
+    query: str, chunks: list[dict], history: Optional[list[dict]] = None
+) -> Iterator[str]:
+    """Stream a grounded answer to query, optionally continuing a
+    multi-turn conversation via history (a list of prior
+    {"role": "user"|"assistant", "content": str} turns).
+    """
+    if not chunks:
+        yield "not found in indexed code"
+        return
+
+    context = _format_context(chunks)
+    user_message = f"Question: {query}\n\nCode excerpts:\n\n{context}"
+
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if history:
+        messages.extend(history)
+    messages.append({"role": "user", "content": user_message})
+
+    yield from _stream_chat_request(messages)
