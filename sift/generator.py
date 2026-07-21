@@ -50,7 +50,13 @@ MAX_TOKENS = 4000
 FREQUENCY_PENALTY = 0.0
 
 CONFIG_PATH = Path.home() / ".sift_config.json"
-DEFAULT_CHAT_MODEL = "meta/llama-3.3-70b-instruct"
+# 70B classic instruct (non-reasoning) fine-tune. Chosen over the 8b
+# (looped/degenerated on vague prompts) and over reasoning models like
+# nemotron-super / qwen3-next (they return content=None, spending the
+# token budget on hidden reasoning_content the app never reads).
+# llama-3.3-70b-instruct would also fit but currently hangs on NVIDIA's
+# hosted endpoint. Slower than the 8b but streams, and stays coherent.
+DEFAULT_CHAT_MODEL = "abacusai/dracarys-llama-3.1-70b-instruct"
 
 
 def _read_config() -> dict:
@@ -233,7 +239,7 @@ def _chat_request(user_message: str) -> str:
         max_tokens=MAX_TOKENS,
         frequency_penalty=FREQUENCY_PENALTY,
     )
-    return response.choices[0].message.content
+    return response.choices[0].message.content or "not found in indexed code"
 
 
 def generate_answer(query: str, chunks: list[dict]) -> str:
@@ -249,6 +255,38 @@ def generate_answer(query: str, chunks: list[dict]) -> str:
     context = _format_context(chunks)
     user_message = f"Question: {query}\n\nCode excerpts:\n\n{context}"
     return _chat_request(user_message)
+
+
+REPETITION_LINE_LIMIT = 3
+REPETITION_MIN_LEN = 24
+
+
+def _stop_on_repetition(deltas: Iterator[str]) -> Iterator[str]:
+    """Cut the stream when a small model degenerates into looping the
+    same text forever (observed on meta/llama-3.1-8b-instruct: it
+    repeated a paragraph until MAX_TOKENS). Stops on either failure
+    shape: a single substantial line (>= REPETITION_MIN_LEN chars)
+    emitted REPETITION_LINE_LIMIT times, OR a small cycle of distinct
+    lines that keeps alternating (the model ping-ponging between 2-3
+    sentences). Short/blank lines (bullets, punctuation) are ignored so
+    legitimately repeated structure isn't clipped."""
+    counts: dict[str, int] = {}
+    pending = ""
+    for delta in deltas:
+        yield delta
+        pending += delta
+        while "\n" in pending:
+            line, pending = pending.split("\n", 1)
+            line = line.strip()
+            if len(line) < REPETITION_MIN_LEN:
+                continue
+            counts[line] = counts.get(line, 0) + 1
+            # single line looping, or a tight cycle where several lines
+            # have each already recurred at least twice.
+            if counts[line] >= REPETITION_LINE_LIMIT:
+                return
+            if sum(1 for c in counts.values() if c >= 2) >= 2:
+                return
 
 
 def _stream_chat_request(messages: list[dict]) -> Iterator[str]:
@@ -304,4 +342,4 @@ def generate_answer_stream(
         messages.extend(history)
     messages.append({"role": "user", "content": user_message})
 
-    yield from _stream_chat_request(messages)
+    yield from _stop_on_repetition(_stream_chat_request(messages))

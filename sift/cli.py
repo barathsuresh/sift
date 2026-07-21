@@ -322,6 +322,32 @@ def _find_flush_boundary(text: str, start: int) -> int:
     return start + break_at + 2
 
 
+_FOLLOWUP_MAX_WORDS = 6
+_REFERENTIAL_WORDS = {"it", "this", "that", "them", "they", "these", "those"}
+_BARE_CONTINUATIONS = {"explain", "elaborate", "continue", "more", "expand"}
+
+
+def _is_followup(query: str) -> bool:
+    """A short turn that refers back to the current topic rather than
+    naming a new one ("explain it deeply", "how does it work?", "more").
+    Such turns carry almost no keywords of their own, so re-running
+    retrieval on them drifts to whatever generic docs rank highest for
+    the vague wording — the caller reuses the previous turn's sources
+    instead. A referential pronoun points at the prior topic by
+    definition, so reusing those sources is exactly right.
+
+    Deliberately NOT keyed on question words like "how"/"why": a real
+    new question ("How is the automix feature implemented?") starts that
+    way too. Only an explicit pronoun, or a bare 1-2 word continuation
+    command, counts."""
+    words = [w.strip(".,!?;:'\"") for w in query.lower().split()]
+    if not words or len(words) > _FOLLOWUP_MAX_WORDS:
+        return False
+    if _REFERENTIAL_WORDS.intersection(words):
+        return True
+    return len(words) <= 2 and words[0] in _BARE_CONTINUATIONS
+
+
 def _ask_and_render(query: str, repo_id: int, k: int) -> list[dict]:
     """Retrieve + generate + render an answer. Returns the source chunks
     (numbered as displayed), for callers that want to support /show."""
@@ -719,7 +745,13 @@ class SiftREPL:
         console.print(f"[success]k set to {self.k}.[/success]")
 
     def _ask(self, query: str) -> None:
-        results = retriever.hybrid_search(query, self.active_repo_id, k=self.k)
+        # A short referential follow-up ("explain it deeply") reuses the
+        # current topic's sources instead of re-searching on near-empty
+        # keywords, which otherwise drifts to unrelated docs.
+        if self.last_results and _is_followup(query):
+            results = self.last_results
+        else:
+            results = retriever.hybrid_search(query, self.active_repo_id, k=self.k)
 
         # Real streaming, without either failure mode hit before:
         # completed paragraphs/code-fences get printed permanently to

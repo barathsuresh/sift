@@ -11,8 +11,7 @@ requires-python = ">=3.10"
 dependencies = [
     "typer",
     "rich",
-    "tree-sitter<0.22",
-    "tree-sitter-languages",
+    "tree-sitter-language-pack",
     "psycopg[binary]",
     "openai",
     "pathspec",

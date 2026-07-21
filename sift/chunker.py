@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from tree_sitter_languages import get_parser
+from tree_sitter_language_pack import get_parser
 
 MAX_CHUNK_LINES = 150
 
