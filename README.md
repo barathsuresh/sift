@@ -70,7 +70,7 @@ Requires Docker (for Postgres/pgvector) and an [NVIDIA NIM API
 key](https://build.nvidia.com/).
 
 ```bash
-git clone <this-repo>
+git clone https://github.com/barathsuresh/sift.git
 cd sift
 docker compose up -d          # starts Postgres with pgvector on :5432
 pip install -e .
