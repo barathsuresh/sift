@@ -26,21 +26,25 @@ class RateLimiter:
         self._call_times: list[float] = []
 
     def acquire(self) -> None:
-        """Block, if needed, until a call is allowed under the rate cap."""
-        with self._lock:
-            now = time.monotonic()
-            self._call_times = [
-                t for t in self._call_times if now - t < self.period_seconds
-            ]
-            if len(self._call_times) >= self.max_calls:
-                sleep_for = self.period_seconds - (now - self._call_times[0])
-                if sleep_for > 0:
-                    time.sleep(sleep_for)
+        """Block, if needed, until a call is allowed under the rate cap.
+
+        Safe under concurrency: the lock is only ever held to inspect and
+        update the window, never across the sleep -- otherwise one sleeping
+        caller would freeze every other thread waiting on the lock (which
+        deadlocks a thread pool of embedding workers)."""
+        while True:
+            with self._lock:
                 now = time.monotonic()
                 self._call_times = [
                     t for t in self._call_times if now - t < self.period_seconds
                 ]
-            self._call_times.append(time.monotonic())
+                if len(self._call_times) < self.max_calls:
+                    self._call_times.append(now)
+                    return
+                sleep_for = self.period_seconds - (now - self._call_times[0])
+            # Lock released before sleeping; re-check the window on wake
+            # since other threads may have consumed slots meanwhile.
+            time.sleep(max(sleep_for, 0.0))
 
 
 nvidia_rate_limiter = RateLimiter(

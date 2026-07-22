@@ -16,6 +16,7 @@ name is used across NVIDIA's NIM embedding models.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Literal, Optional
 
 import openai
@@ -34,6 +35,11 @@ NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 EMBEDDING_MODEL = "nvidia/llama-nemotron-embed-1b-v2"
 EMBEDDING_DIM = 2048
 EMBED_BATCH_SIZE = 50
+# Concurrent in-flight embedding requests. The shared nvidia_rate_limiter
+# caps total throughput at 40 req/min regardless, so this only needs to be
+# large enough to keep the cap saturated despite per-request latency; 8
+# leaves headroom for slow requests. DB writes stay serial in the caller.
+EMBED_CONCURRENCY = 8
 
 _client: Optional[OpenAI] = None
 
@@ -48,12 +54,18 @@ def _get_client() -> OpenAI:
             raise NotLoggedInError(
                 "No NVIDIA API key set. Run `sift login` or set NVIDIA_API_KEY."
             )
-        _client = OpenAI(base_url=NVIDIA_BASE_URL, api_key=api_key)
+        # timeout so a hung connection fails (and tenacity retries) instead
+        # of parking an embedding worker forever.
+        _client = OpenAI(
+            base_url=NVIDIA_BASE_URL, api_key=api_key, timeout=60.0, max_retries=0
+        )
     return _client
 
 
 @retry(
-    retry=retry_if_exception_type(openai.RateLimitError),
+    retry=retry_if_exception_type(
+        (openai.RateLimitError, openai.APITimeoutError, openai.APIConnectionError)
+    ),
     wait=wait_random_exponential(multiplier=1, max=60),
     stop=stop_after_attempt(6),
     reraise=True,
@@ -99,21 +111,34 @@ def embed_chunks(
     conn = db.get_connection()
     try:
         pending = db.get_chunks_missing_embedding(conn, repo_id)
+        batches = [
+            pending[offset : offset + EMBED_BATCH_SIZE]
+            for offset in range(0, len(pending), EMBED_BATCH_SIZE)
+        ]
         total = 0
 
-        for offset in range(0, len(pending), EMBED_BATCH_SIZE):
-            batch = pending[offset : offset + EMBED_BATCH_SIZE]
-            texts = [row["content"] for row in batch]
-            vectors = _embed_request(texts, input_type="passage")
+        # API calls run concurrently (rate-limiter-gated); DB writes stay
+        # serial here in the main thread since the connection isn't shared.
+        with ThreadPoolExecutor(max_workers=EMBED_CONCURRENCY) as pool:
+            futures = {
+                pool.submit(
+                    _embed_request,
+                    [row["content"] for row in batch],
+                    "passage",
+                ): batch
+                for batch in batches
+            }
+            for future in as_completed(futures):
+                batch = futures[future]
+                vectors = future.result()
+                updates = [
+                    (row["id"], vector) for row, vector in zip(batch, vectors)
+                ]
+                db.update_chunk_embeddings(conn, updates)
 
-            updates = [
-                (row["id"], vector) for row, vector in zip(batch, vectors)
-            ]
-            db.update_chunk_embeddings(conn, updates)
-
-            total += len(batch)
-            if on_batch is not None:
-                on_batch(len(batch))
+                total += len(batch)
+                if on_batch is not None:
+                    on_batch(len(batch))
 
         return total
     finally:

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from sift import db
+from sift import db, embedder
 from sift.ingest import (
     RepoLockedError,
     get_changed_or_deleted_files,
@@ -220,3 +220,57 @@ def test_ingest_repo_releases_lock_after_finishing(tmp_path, cleanup_repo):
     repo_id2, total_chunks2, _ = ingest_repo(tmp_path, repo_name, force=True)
     assert repo_id2 == repo_id
     assert total_chunks2 >= 1
+
+
+def test_ingest_repo_resumes_without_wiping_embeddings(tmp_path, cleanup_repo):
+    """An interrupted full index (chunks written, last_indexed_sha not yet
+    recorded) must resume on re-run: unchanged files keep their rows and
+    any embeddings already computed, instead of being deleted + re-chunked
+    back to NULL."""
+    (tmp_path / "a.py").write_text("def foo():\n    return 1\n")
+    _init_repo(tmp_path)
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "init")
+    repo_name = f"sift-test-resume-{uuid.uuid4().hex[:12]}"
+    cleanup_repo.append(repo_name)
+
+    repo_id, _, _ = ingest_repo(tmp_path, repo_name)
+
+    conn = db.get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM chunks WHERE repo_id = %s LIMIT 1", (repo_id,)
+            )
+            chunk_id = cur.fetchone()[0]
+        db.update_chunk_embeddings(conn, [(chunk_id, [0.1] * embedder.EMBEDDING_DIM)])
+        # Simulate the interrupted run: rows exist but the run never got
+        # far enough to record last_indexed_sha.
+        db.update_last_indexed_sha(conn, repo_id, None)
+    finally:
+        conn.close()
+
+    ingest_repo(tmp_path, repo_name)  # re-run, must resume not wipe
+
+    conn = db.get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM chunks "
+                "WHERE id = %s AND embedding IS NOT NULL",
+                (chunk_id,),
+            )
+            assert cur.fetchone()[0] == 1  # same row, embedding preserved
+    finally:
+        conn.close()
+
+    # force=True must still re-chunk: the row is recreated, so the old id
+    # (and its embedding) is gone.
+    ingest_repo(tmp_path, repo_name, force=True)
+    conn = db.get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM chunks WHERE id = %s", (chunk_id,))
+            assert cur.fetchone()[0] == 0
+    finally:
+        conn.close()

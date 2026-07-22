@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Iterator, Optional
 
+import httpx
 import openai
 from openai import OpenAI
 from tenacity import (
@@ -202,6 +203,15 @@ def list_models() -> list[str]:
     return sorted(m.id for m in client.models.list())
 
 
+# A single chunk should never dominate (let alone overflow) the model's
+# context. Oversized chunks exist -- data/minified files the generic-text
+# fallback windows by line count, so a 300KB JSON on a few long lines
+# becomes one chunk. Truncate defensively here; ~24K chars (~6K tokens) is
+# ample source for any real answer, and keeps min_k big chunks well under
+# the model limit even before the token-budget cap counts them.
+MAX_CONTEXT_CHARS_PER_CHUNK = 24000
+
+
 def _format_context(chunks: list[dict]) -> str:
     blocks = []
     for chunk in chunks:
@@ -210,7 +220,10 @@ def _format_context(chunks: list[dict]) -> str:
             b for b in (chunk.get("class_name"), chunk.get("function_name")) if b
         )
         header = f"### {label}" + (f" ({name_bits})" if name_bits else "")
-        blocks.append(f"{header}\n```{chunk.get('language', '')}\n{chunk['content']}\n```")
+        content = chunk["content"]
+        if len(content) > MAX_CONTEXT_CHARS_PER_CHUNK:
+            content = content[:MAX_CONTEXT_CHARS_PER_CHUNK] + "\n… [truncated]"
+        blocks.append(f"{header}\n```{chunk.get('language', '')}\n{content}\n```")
     return "\n\n".join(blocks)
 
 
@@ -289,15 +302,55 @@ def _stop_on_repetition(deltas: Iterator[str]) -> Iterator[str]:
                 return
 
 
+class NoAnswerError(RuntimeError):
+    """The model finished (or kept timing out) without producing any
+    answer text. Distinct from a transport error: the request itself
+    'succeeded', but the chosen model gave nothing usable — an empty
+    completion, or a reasoning-only model whose hidden reasoning_content
+    this app doesn't stream, or a cold/slow endpoint that never emitted
+    a single content token. Carries an actionable message so the REPL's
+    error handler tells the user to switch models instead of showing a
+    blank answer or a raw "read operation timed out"."""
+
+
+def _no_answer_message(reason: str) -> str:
+    return (
+        f"Model '{CHAT_MODEL}' {reason} "
+        f"Switch models with /model (e.g. {DEFAULT_CHAT_MODEL})."
+    )
+
+
+# Cap consecutive no-content read timeouts before giving up. A reasoning
+# model that buffers its hidden reasoning never sends a content byte, so
+# every attempt burns the full REQUEST_TIMEOUT_SECONDS. Without this cap
+# it would loop the whole STREAM_MAX_RETRIES budget (minutes) before
+# surfacing anything; two attempts is enough to rule out a transient
+# cold start while failing fast on a model that will never answer.
+MAX_NO_CONTENT_TIMEOUTS = 2
+
+
 def _stream_chat_request(messages: list[dict]) -> Iterator[str]:
     """Yield content deltas from a streamed chat completion.
 
-    Retries from scratch (with backoff) on a rate limit or
-    connection/timeout error raised before any tokens are yielded. Any
-    of these mid-stream (rare — the request already succeeded) is not
-    retried here.
+    Guarantees the caller never gets a silent blank or an opaque hang:
+    - if the stream finishes with zero answer text (empty completion, or
+      a reasoning-only model), raise NoAnswerError with an actionable
+      message rather than yielding nothing;
+    - a read timeout with nothing produced (cold/reasoning endpoint that
+      never emits a token) is retried at most MAX_NO_CONTENT_TIMEOUTS
+      times, then surfaced as NoAnswerError instead of looping the full
+      retry budget for minutes;
+    - once real content has already streamed, a mid-stream transport
+      error stops cleanly instead of restarting from scratch (which
+      would duplicate the answer already printed to the user).
+
+    Rate limits and connection errors *before* any content is still
+    retried from scratch with backoff, as before.
     """
-    last_error: Optional[BaseException] = None
+    produced_content = False
+    saw_reasoning = False
+    timeout_attempts = 0
+
     for attempt in range(STREAM_MAX_RETRIES):
         nvidia_rate_limiter.acquire()
         client = _get_client()
@@ -313,14 +366,52 @@ def _stream_chat_request(messages: list[dict]) -> Iterator[str]:
             for chunk in stream:
                 if not chunk.choices:
                     continue
-                delta = chunk.choices[0].delta.content
-                if delta:
-                    yield delta
-            return
-        except RETRYABLE_ERRORS as e:
-            last_error = e
+                delta = chunk.choices[0].delta
+                # NIM reasoning models put their thinking here and leave
+                # .content None the whole time — track it so an answer of
+                # pure reasoning is reported as such, not as "no output".
+                if getattr(delta, "reasoning_content", None):
+                    saw_reasoning = True
+                content = delta.content
+                if content:
+                    produced_content = True
+                    yield content
+            break
+        # openai only wraps httpx errors into its own exception types at
+        # request *initiation*. While *iterating* a stream, a stall reading
+        # the SSE body surfaces as a raw httpx.ReadTimeout / TransportError,
+        # unwrapped -- so both families must be caught here or a mid-stream
+        # timeout escapes as the bare "read operation timed out" crash.
+        # (httpx.TimeoutException is a subclass of httpx.TransportError, so
+        # the timeout clause must come first.)
+        except (openai.APITimeoutError, httpx.TimeoutException) as e:
+            if produced_content:
+                return  # already answered; don't restart and duplicate
+            timeout_attempts += 1
+            if timeout_attempts >= MAX_NO_CONTENT_TIMEOUTS:
+                raise NoAnswerError(
+                    _no_answer_message(
+                        "timed out without producing any output — the endpoint "
+                        "is slow/cold, or it's a reasoning-only model."
+                    )
+                ) from e
             time.sleep(min(60, 2**attempt))
-    raise last_error
+        except (openai.RateLimitError, openai.APIConnectionError, httpx.TransportError) as e:
+            if produced_content:
+                return  # already answered; don't restart and duplicate
+            if attempt == STREAM_MAX_RETRIES - 1:
+                raise
+            time.sleep(min(60, 2**attempt))
+
+    if not produced_content:
+        if saw_reasoning:
+            raise NoAnswerError(
+                _no_answer_message(
+                    "returned only hidden reasoning and no answer text — it "
+                    "looks like a reasoning model this app can't stream."
+                )
+            )
+        raise NoAnswerError(_no_answer_message("returned no output."))
 
 
 def generate_answer_stream(

@@ -748,10 +748,19 @@ class SiftREPL:
         # A short referential follow-up ("explain it deeply") reuses the
         # current topic's sources instead of re-searching on near-empty
         # keywords, which otherwise drifts to unrelated docs.
-        if self.last_results and _is_followup(query):
+        followup = bool(self.last_results and _is_followup(query))
+        if followup:
             results = self.last_results
         else:
             results = retriever.hybrid_search(query, self.active_repo_id, k=self.k)
+
+        # Only feed prior turns as context on a follow-up. A fresh,
+        # standalone question must be answered purely from its own
+        # retrieved excerpts -- otherwise the previous answer bleeds in
+        # (observed: an API-server watch question answered with the prior
+        # turn's kube-proxy iptables text). Follow-ups genuinely need the
+        # history; unrelated consecutive questions are poisoned by it.
+        history = self.conversation_history if followup else None
 
         # Real streaming, without either failure mode hit before:
         # completed paragraphs/code-fences get printed permanently to
@@ -774,7 +783,7 @@ class SiftREPL:
         console.print("[brand]sift[/brand]")
         with Live(console=console, refresh_per_second=12) as live:
             for delta in generator.generate_answer_stream(
-                query, results, history=self.conversation_history
+                query, results, history=history
             ):
                 full_text += delta
 

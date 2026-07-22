@@ -187,6 +187,7 @@ def _process_file(
     repo_path: Path,
     repo_id: int,
     rel_path: str,
+    force: bool = False,
 ) -> tuple[int, Optional[str]]:
     """Delete + re-chunk + re-upsert a single file.
 
@@ -194,6 +195,11 @@ def _process_file(
     success, else a short category string for the caller to tally and
     report, instead of silently returning 0 with no visibility into
     why a file contributed nothing.
+
+    Resume: unless force=True, a file already chunked at its current
+    blob SHA is left untouched (rows and any computed embeddings kept),
+    so re-running an interrupted full index picks up where it stopped
+    instead of deleting and re-embedding everything from scratch.
     """
     file_path = repo_path / rel_path
 
@@ -207,6 +213,11 @@ def _process_file(
         git_sha = get_git_sha(repo_path, file_path)
     except (OSError, subprocess.SubprocessError):
         return 0, "unreadable"
+
+    if not force:
+        already = db.count_chunks_at_sha(conn, repo_id, rel_path, git_sha)
+        if already:
+            return already, None
 
     db.delete_chunks_for_file(conn, repo_id, rel_path)
 
@@ -278,7 +289,7 @@ def ingest_repo(
                 for file_path in walk_repo(repo_path):
                     rel_path = str(file_path.relative_to(repo_path))
                     chunks_stored, skip_reason = _process_file(
-                        conn, repo_path, repo_id, rel_path
+                        conn, repo_path, repo_id, rel_path, force=force
                     )
                     total_chunks += chunks_stored
                     _tally(skip_reason)

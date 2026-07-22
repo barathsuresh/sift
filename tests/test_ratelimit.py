@@ -98,3 +98,33 @@ def test_acquire_is_thread_safe_under_concurrent_use():
 
     assert not errors
     assert len(limiter._call_times) == 400
+
+
+def test_acquire_does_not_deadlock_when_cap_is_hit_concurrently():
+    """Workers that hit the cap must sleep WITHOUT holding the lock, else
+    one sleeper freezes every other thread (the bug that wedged the
+    concurrent embedder). Uses a tiny real window so hitting the cap is
+    the common path, and asserts every worker finishes."""
+    import threading
+    import time as real_time
+
+    limiter = RateLimiter(max_calls=4, period_seconds=0.2)
+    errors = []
+
+    def worker():
+        try:
+            for _ in range(4):
+                limiter.acquire()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(6)]
+    start = real_time.monotonic()
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)  # deadlock guard: old sleep-under-lock would hang
+
+    assert all(not t.is_alive() for t in threads)  # none stuck
+    assert not errors
+    assert real_time.monotonic() - start < 15

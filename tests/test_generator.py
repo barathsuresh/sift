@@ -199,3 +199,162 @@ def test_format_context_includes_file_and_lines():
     assert "a.py:1-5" in context
     assert "foo" in context
     assert "def foo(): pass" in context
+
+
+class _Delta:
+    def __init__(self, content=None, reasoning_content=None):
+        self.content = content
+        if reasoning_content is not None:
+            self.reasoning_content = reasoning_content
+
+
+class _StreamChunk:
+    def __init__(self, delta):
+        self.choices = [type("Choice", (), {"delta": delta})()]
+
+
+class _StreamCompletions:
+    """Streaming fake: create() returns an iterator of chunks, or raises
+    part-way through if `raise_after` is set (to simulate a mid-stream
+    transport failure)."""
+
+    def __init__(self, chunks, raise_after=None, error_factory=None):
+        self.chunks = chunks
+        self.raise_after = raise_after
+        self.error_factory = error_factory
+        self.calls = 0
+
+    def create(self, **kwargs):
+        self.calls += 1
+
+        def gen():
+            for i, chunk in enumerate(self.chunks):
+                if self.raise_after is not None and i == self.raise_after:
+                    raise self.error_factory()
+                yield chunk
+
+        return gen()
+
+
+def _no_rate_limit(monkeypatch):
+    monkeypatch.setattr(generator.nvidia_rate_limiter, "acquire", lambda: None)
+    monkeypatch.setattr(generator.time, "sleep", lambda s: None)
+
+
+def _timeout_error():
+    req = httpx.Request("POST", "https://example.com")
+    return openai.APITimeoutError(request=req)
+
+
+def _httpx_read_timeout():
+    # the RAW exception a mid-stream stall actually raises: openai does not
+    # wrap httpx errors while iterating the SSE body, only at request start.
+    return httpx.ReadTimeout("The read operation timed out")
+
+
+def test_stream_yields_content_deltas(monkeypatch):
+    generator.save_api_key("nvapi-test-key")
+    _no_rate_limit(monkeypatch)
+    chunks = [_StreamChunk(_Delta(content="hello ")), _StreamChunk(_Delta(content="world"))]
+    fake = _StreamCompletions(chunks)
+    monkeypatch.setattr(generator, "_get_client", lambda: _FakeClient(fake))
+
+    assert "".join(generator._stream_chat_request([])) == "hello world"
+
+
+def test_stream_raises_no_answer_on_empty_completion(monkeypatch):
+    # every delta has content=None (maverick's observed blank output):
+    # must raise a clear NoAnswerError, never yield an empty stream.
+    generator.save_api_key("nvapi-test-key")
+    _no_rate_limit(monkeypatch)
+    chunks = [_StreamChunk(_Delta(content=None)), _StreamChunk(_Delta(content=None))]
+    monkeypatch.setattr(generator, "_get_client", lambda: _FakeClient(_StreamCompletions(chunks)))
+
+    with pytest.raises(generator.NoAnswerError) as exc:
+        list(generator._stream_chat_request([]))
+    assert "no output" in str(exc.value)
+
+
+def test_stream_reports_reasoning_only_model(monkeypatch):
+    # a reasoning model streams reasoning_content but never .content:
+    # the message must call that out (so the user picks an instruct model).
+    generator.save_api_key("nvapi-test-key")
+    _no_rate_limit(monkeypatch)
+    chunks = [_StreamChunk(_Delta(reasoning_content="thinking...")) for _ in range(3)]
+    monkeypatch.setattr(generator, "_get_client", lambda: _FakeClient(_StreamCompletions(chunks)))
+
+    with pytest.raises(generator.NoAnswerError) as exc:
+        list(generator._stream_chat_request([]))
+    assert "reasoning" in str(exc.value).lower()
+
+
+def test_stream_gives_up_after_repeated_no_content_timeouts(monkeypatch):
+    # a reasoning/cold endpoint that never emits a token must fail fast
+    # (bounded timeout attempts), not loop the whole retry budget.
+    generator.save_api_key("nvapi-test-key")
+    _no_rate_limit(monkeypatch)
+    fake = _StreamCompletions([None], raise_after=0, error_factory=_timeout_error)
+    monkeypatch.setattr(generator, "_get_client", lambda: _FakeClient(fake))
+
+    with pytest.raises(generator.NoAnswerError):
+        list(generator._stream_chat_request([]))
+    assert fake.calls == generator.MAX_NO_CONTENT_TIMEOUTS
+
+
+def test_stream_handles_raw_httpx_read_timeout(monkeypatch):
+    # regression: a mid-stream stall raises a RAW httpx.ReadTimeout (openai
+    # doesn't wrap it during SSE iteration). It must be caught and bounded
+    # to NoAnswerError, never escape as the bare "read operation timed out".
+    generator.save_api_key("nvapi-test-key")
+    _no_rate_limit(monkeypatch)
+    fake = _StreamCompletions([None], raise_after=0, error_factory=_httpx_read_timeout)
+    monkeypatch.setattr(generator, "_get_client", lambda: _FakeClient(fake))
+
+    with pytest.raises(generator.NoAnswerError):
+        list(generator._stream_chat_request([]))
+    assert fake.calls == generator.MAX_NO_CONTENT_TIMEOUTS
+
+
+def test_stream_httpx_timeout_after_content_stops_clean(monkeypatch):
+    # raw httpx timeout AFTER text streamed: keep what we have, don't restart.
+    generator.save_api_key("nvapi-test-key")
+    _no_rate_limit(monkeypatch)
+    chunks = [_StreamChunk(_Delta(content="partial")), None]
+    fake = _StreamCompletions(chunks, raise_after=1, error_factory=_httpx_read_timeout)
+    monkeypatch.setattr(generator, "_get_client", lambda: _FakeClient(fake))
+
+    assert "".join(generator._stream_chat_request([])) == "partial"
+    assert fake.calls == 1
+
+
+def test_stream_does_not_restart_after_content_then_error(monkeypatch):
+    # content already streamed, then a mid-stream timeout: must stop
+    # cleanly with what it has, NOT restart (which would duplicate text).
+    generator.save_api_key("nvapi-test-key")
+    _no_rate_limit(monkeypatch)
+    chunks = [_StreamChunk(_Delta(content="partial")), None]  # None triggers raise_after
+    fake = _StreamCompletions(chunks, raise_after=1, error_factory=_timeout_error)
+    monkeypatch.setattr(generator, "_get_client", lambda: _FakeClient(fake))
+
+    assert "".join(generator._stream_chat_request([])) == "partial"
+    assert fake.calls == 1  # no restart
+
+
+def test_format_context_truncates_oversized_chunk():
+    # a single giant chunk (e.g. a 300KB data file the generic-text
+    # fallback windowed by line, not size) must not blow the model context.
+    big = "x" * (generator.MAX_CONTEXT_CHARS_PER_CHUNK * 3)
+    chunks = [
+        {
+            "file_path": "data.json",
+            "start_line": 1,
+            "end_line": 2,
+            "class_name": None,
+            "function_name": None,
+            "language": "text",
+            "content": big,
+        }
+    ]
+    context = generator._format_context(chunks)
+    assert "[truncated]" in context
+    assert len(context) < generator.MAX_CONTEXT_CHARS_PER_CHUNK + 200

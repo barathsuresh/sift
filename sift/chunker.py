@@ -196,6 +196,19 @@ def _rust_impl_type_name(node, source: bytes) -> Optional[str]:
     return _node_text(type_node, source)
 
 
+def _kotlin_name(node, source: bytes) -> Optional[str]:
+    """Kotlin class_declaration / function_declaration expose their name as
+    a type_identifier / simple_identifier child, not a "name" field, so
+    _get_name (child_by_field_name) returns None. Take the first such
+    child. For an extension function (`fun Foo.bar()`) the receiver is a
+    user_type wrapper, not a bare identifier, so the function's own
+    simple_identifier is still the first match."""
+    for child in node.named_children:
+        if child.type in ("simple_identifier", "type_identifier"):
+            return _node_text(child, source)
+    return None
+
+
 def _get_function_name(node, source: bytes, language: str) -> Optional[str]:
     if language in ("c", "cpp"):
         return _c_like_function_name(node, source)

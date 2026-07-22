@@ -210,6 +210,22 @@ def delete_chunks_for_file(conn: psycopg.Connection, repo_id: int, file_path: st
     conn.commit()
 
 
+def count_chunks_at_sha(
+    conn: psycopg.Connection, repo_id: int, file_path: str, git_sha: str
+) -> int:
+    """How many chunks are already stored for this repo + file at exactly
+    git_sha. Non-zero means the file was fully chunked at its current
+    content, so a re-index can skip re-processing it (and keep any
+    embeddings already computed for those rows)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT count(*) FROM chunks "
+            "WHERE repo_id = %s AND file_path = %s AND git_sha = %s",
+            (repo_id, file_path, git_sha),
+        )
+        return cur.fetchone()[0]
+
+
 def count_chunks_missing_embedding(conn: psycopg.Connection, repo_id: int) -> int:
     """Count chunks in this repo with no embedding yet."""
     with conn.cursor() as cur:

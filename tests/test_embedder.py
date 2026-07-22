@@ -162,3 +162,36 @@ def test_embed_chunks_writes_back_embeddings_for_pending_rows(monkeypatch):
     assert total == 2
     assert batches_seen == [2]
     assert [chunk_id for chunk_id, _ in updates_written] == [1, 2]
+
+
+def test_embed_chunks_concurrent_covers_every_row_once(monkeypatch):
+    """Many batches run concurrently; every pending row must be embedded
+    and written back exactly once (order-independent)."""
+    generator.save_api_key("nvapi-test-key")
+    recorder = _RecordingEmbeddings()
+    monkeypatch.setattr(embedder, "_get_client", lambda: _FakeClient(recorder))
+
+    n = embedder.EMBED_BATCH_SIZE * 5 + 7  # 257 rows -> 6 batches
+    pending_rows = [{"id": i, "content": f"c{i}"} for i in range(n)]
+    updates_written = []
+    write_lock = __import__("threading").Lock()
+
+    class _FakeConn:
+        def close(self):
+            pass
+
+    monkeypatch.setattr(embedder.db, "get_connection", lambda: _FakeConn())
+    monkeypatch.setattr(
+        embedder.db, "get_chunks_missing_embedding", lambda conn, repo_id: pending_rows
+    )
+
+    def _record(conn, updates):
+        with write_lock:  # writes are serial in prod; guard the test list anyway
+            updates_written.extend(updates)
+
+    monkeypatch.setattr(embedder.db, "update_chunk_embeddings", _record)
+
+    total = embedder.embed_chunks(repo_id=1)
+
+    assert total == n
+    assert sorted(cid for cid, _ in updates_written) == list(range(n))
