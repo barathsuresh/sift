@@ -28,7 +28,7 @@ EXT_LANGUAGE = {
     ".cxx": "cpp",
     ".hpp": "cpp",
     ".hh": "cpp",
-    ".cs": "c_sharp",
+    ".cs": "csharp",
     ".rs": "rust",
     ".php": "php",
     ".kt": "kotlin",
@@ -48,7 +48,7 @@ CONTAINER_TYPES = {
     "ruby": {"class", "module"},
     "c": set(),
     "cpp": {"class_specifier", "struct_specifier"},
-    "c_sharp": {"class_declaration", "interface_declaration", "struct_declaration"},
+    "csharp": {"class_declaration", "interface_declaration", "struct_declaration"},
     "rust": {"impl_item"},
     "php": {"class_declaration"},
     "kotlin": {"class_declaration"},
@@ -65,7 +65,7 @@ FUNCTION_TYPES = {
     "ruby": {"method", "singleton_method"},
     "c": {"function_definition"},
     "cpp": {"function_definition"},
-    "c_sharp": {"method_declaration", "constructor_declaration"},
+    "csharp": {"method_declaration", "constructor_declaration"},
     "rust": {"function_item"},
     "php": {"method_declaration", "function_definition"},
     "kotlin": {"function_declaration"},
@@ -176,6 +176,16 @@ def _c_like_function_name(node, source: bytes) -> Optional[str]:
     return None
 
 
+def _kotlin_name(node, source: bytes) -> Optional[str]:
+    """Kotlin's grammar exposes no "name" field on function_declaration /
+    class_declaration — the identifier is just the first
+    simple_identifier/type_identifier child after the keyword."""
+    for child in node.children:
+        if child.type in ("simple_identifier", "type_identifier"):
+            return _node_text(child, source)
+    return None
+
+
 def _rust_impl_type_name(node, source: bytes) -> Optional[str]:
     """Rust methods live in a separate `impl Foo { ... }` block, not
     inside the struct itself — the target type is impl_item's "type"
@@ -189,12 +199,16 @@ def _rust_impl_type_name(node, source: bytes) -> Optional[str]:
 def _get_function_name(node, source: bytes, language: str) -> Optional[str]:
     if language in ("c", "cpp"):
         return _c_like_function_name(node, source)
+    if language == "kotlin":
+        return _kotlin_name(node, source)
     return _get_name(node, source)
 
 
 def _get_container_name(node, source: bytes, language: str) -> Optional[str]:
     if language == "rust" and node.type == "impl_item":
         return _rust_impl_type_name(node, source)
+    if language == "kotlin":
+        return _kotlin_name(node, source)
     return _get_name(node, source)
 
 
